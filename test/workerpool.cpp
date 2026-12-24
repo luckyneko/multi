@@ -531,7 +531,7 @@ TEST_CASE("WorkerPool: a running task can still steal once stop has closed the p
 	multi::details::WorkerPool pool;
 	pool.start(1);
 
-	constexpr int k_nested = 4;
+	static constexpr int k_nested = 4; // static: the nested lambdas read it without a capture
 	std::atomic<bool> outerRunning(false);
 	std::atomic<int> nestedRan(0);
 	bool answered = false;
