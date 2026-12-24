@@ -55,8 +55,16 @@ namespace multi::details
 		template <class Gen>
 		void submitBatch(size_t count, Gen&& gen);
 
-		// Steal one task from any worker deque for external-caller participation.
+		// Steal one task from any worker deque, for a caller that waits. False if
+		// there is none to take. A stopping pool still lets its queued tasks be
+		// stolen, although it takes no new ones: it refuses thieves only once
+		// nothing is queued.
 		bool tryStealAny(Task* task);
+
+		// tryStealAny, and run the task here. stop() does not return before the
+		// task does, whichever thread this is, so the task must not wait for
+		// stop() or call it.
+		bool tryRunStolen();
 
 		bool isActive() const { return m_opLock.isActive(); }
 		size_t threadCount() const { return m_workerCount; }
@@ -65,6 +73,9 @@ namespace multi::details
 		void workerMain(size_t workerIndex);
 		bool tryGetTask(size_t workerIndex, Task* task);
 		bool tryGetTaskBeforePark(size_t workerIndex, Task* task);
+
+		// Scan every deque once for a task. The caller holds an m_stealLock slot.
+		bool stealFromAny(Task* task);
 
 		// The only wake site: lock/unlock the worker's mutex, then notify. Claims
 		// the worker (clears its parked flag) if it is parked, and returns
@@ -111,7 +122,10 @@ namespace multi::details
 		size_t m_workerCount = 0;
 
 		// Hot, cache-line-isolated atomics.
+		// m_opLock admits new work and is what isActive() and the workers read;
+		// m_stealLock admits thieves. A slot of either keeps m_workers alive.
 		alignas(CACHE_LINE_SIZE) OperationLock m_opLock;
+		alignas(CACHE_LINE_SIZE) OperationLock m_stealLock;
 		alignas(CACHE_LINE_SIZE) std::atomic<size_t> m_nextWorker;
 		alignas(CACHE_LINE_SIZE) std::atomic<size_t> m_nextVictim;
 		// Workers with parked set. Each worker's +1/-1 happens under its own

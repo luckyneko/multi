@@ -85,7 +85,7 @@ int main()
     multi::waitAll(jobHdl);
 
     // A Handle you don't keep does NOT wait on destruction; the task still
-    // runs on the pool and is guaranteed done once stop() drains the workers.
+    // runs on the pool and is guaranteed done once stop() returns.
     multi::async([&]() { ++i; });
 
     // Tasks that return a value: wait for completion, then read the result
@@ -120,7 +120,8 @@ int main()
     std::atomic<int> remaining{N};
     multi::waitUntil([&]{ return remaining.load() == 0; });
 
-    // Wait for all jobs, and close threads.
+    // Wait for all jobs, and close threads. For application shutdown only:
+    // never call stop() from within a task, or have a task wait for it.
     multi::stop();
 }
 ```

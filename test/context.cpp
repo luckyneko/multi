@@ -15,6 +15,7 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <multi/context.h>
 #include <multi/details/platform.h>
 #include <mutex>
@@ -34,6 +35,43 @@ namespace
 	// Long enough to take a waiter well past details::WAIT_SPIN_TIME, into its
 	// sleeping phase (see the long-wait cases below).
 	constexpr auto LONG_TASK = std::chrono::milliseconds(300);
+
+	// Block, without stealing, until another thread's stop() has closed context.
+	// From then on a task runs inline, so a probe that ran on this thread says so.
+	// One that came too early stays queued and may outlive this call, and a full
+	// deque would run one inline too, so they come ever further apart.
+	void awaitClosed(multi::Context& context)
+	{
+		const auto ranOn = std::make_shared<std::atomic<std::thread::id>>();
+		for (int probes = 1;; ++probes)
+		{
+			context.async([ranOn]()
+						  { ranOn->store(std::this_thread::get_id()); });
+			if (ranOn->load() == std::this_thread::get_id())
+				return;
+			std::this_thread::sleep_for(std::chrono::milliseconds(probes));
+		}
+	}
+
+	// Whether context.stop() returns in time. If it does not, its thread is left
+	// behind, keeping owner (which holds context, and whatever the stuck tasks
+	// use) alive, so the case fails an assertion instead of hanging the suite.
+	bool stopReturns(std::shared_ptr<void> owner, multi::Context& context)
+	{
+		const auto stopped = std::make_shared<std::atomic<bool>>(false);
+		std::thread stopper([owner = std::move(owner), stopped, &context]()
+							{
+			context.stop();
+			stopped->store(true); });
+		const bool inTime = support::waitFor([&stopped]()
+											 { return stopped->load(); },
+											 std::chrono::seconds(10));
+		if (inTime)
+			stopper.join();
+		else
+			stopper.detach();
+		return inTime;
+	}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -329,6 +367,238 @@ TEST_CASE("Context: a long wait stops spinning")
 	CHECK(cpu < wall / 2);
 
 	context.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Stopping under a wait: stop() closes the pool to new work and then joins, while
+// a task on a worker may still be waiting for work it dispatched before that.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Context: stop lets a running task finish the work it dispatched")
+{
+	const auto [shape, items] = GENERATE(table<std::string, int>({{"range", 4}, {"parallel", 2}, {"waitAll", 3}}));
+	CAPTURE(shape);
+
+	// Shared with the threads rather than on this frame: if stop() never returns,
+	// they outlive the case, which then fails and leaves them behind.
+	struct State
+	{
+		multi::Context context;
+		std::atomic<bool> dispatched{false};
+		std::atomic<int> ran{0};
+		std::atomic<bool> stopped{false};
+	};
+	const auto state = std::make_shared<State>();
+	state->context.start(1);
+
+	// Whichever item the only worker runs first holds it until stop() has closed
+	// the pool, when async() runs inline and so is complete at once. The other
+	// items are queued by then, and only the waiting worker can run them. Each
+	// probe that comes too early stays queued, and a full deque would run one
+	// inline as well, so they come ever further apart.
+	const auto item = [s = state.get()]()
+	{
+		if (!s->dispatched.exchange(true))
+		{
+			for (int probes = 1; !s->context.async([]() {}).complete(); ++probes)
+				std::this_thread::sleep_for(std::chrono::milliseconds(probes));
+		}
+		s->ran.fetch_add(1);
+	};
+	state->context.async([s = state.get(), item, shape = shape]()
+						 {
+		if (shape == "range")
+			s->context.range(multi::PerItem, 0, 4, 1, [&item](int)
+							 { item(); });
+		else if (shape == "parallel") // two tasks: one queued, one run at once
+			s->context.parallel(item, item);
+		else
+		{
+			const auto handles = s->context.async(item, item, item);
+			s->context.waitAll(handles);
+		} });
+
+	support::awaitFlag(state->dispatched);
+	std::thread stopper([state]()
+						{
+		state->context.stop();
+		state->stopped = true; });
+	const bool stopped = support::waitFor([&state]()
+										  { return state->stopped.load(); },
+										  std::chrono::seconds(10));
+	if (stopped)
+		stopper.join();
+	else
+		stopper.detach();
+
+	REQUIRE(stopped);
+	CHECK(state->ran.load() == items);
+}
+
+// In the next three the work that stop() depends on is left to a thread that
+// stop() does not itself wait for.
+
+TEST_CASE("Context: stop returns when a task blocks on an outside thread inside range")
+{
+	struct State
+	{
+		multi::Context context;
+		std::atomic<bool> dispatched{false};
+		std::atomic<int> ran{0};
+	};
+	const auto state = std::make_shared<State>();
+	state->context.start(1);
+
+	// The only worker sits in join, so the outside thread runs every item. The
+	// first holds it until the pool has closed, with the other three queued.
+	state->context.async([s = state.get()]()
+						 {
+		std::thread outside([s]()
+							{ s->context.range(multi::PerItem, 0, 4, 1, [s](int)
+											   {
+				if (!s->dispatched.exchange(true))
+					awaitClosed(s->context);
+				s->ran.fetch_add(1); }); });
+		outside.join(); });
+
+	support::awaitFlag(state->dispatched);
+	REQUIRE(stopReturns(state, state->context));
+	CHECK(state->ran.load() == 4);
+}
+
+TEST_CASE("Context: stop returns when a task waits on another pool's task inside range")
+{
+	struct State
+	{
+		multi::Context context;
+		multi::Context other;
+		std::atomic<bool> otherRunning{false};
+		std::atomic<bool> dispatched{false};
+		std::atomic<int> ran{0};
+	};
+	const auto state = std::make_shared<State>();
+	state->context.start(1);
+	state->other.start(1);
+
+	// context's worker waits in other, so other's worker runs every item of the
+	// range in context. The first holds it until context has closed.
+	state->context.async([s = state.get()]()
+						 {
+		const auto handle = s->other.async([s]()
+										   {
+			s->otherRunning = true;
+			s->context.range(multi::PerItem, 0, 4, 1, [s](int)
+							 {
+				if (!s->dispatched.exchange(true))
+					awaitClosed(s->context);
+				s->ran.fetch_add(1); }); });
+		// Not before other's worker has it: this one could steal it.
+		support::awaitFlag(s->otherRunning);
+		s->other.waitAll(handle); });
+
+	support::awaitFlag(state->dispatched);
+	REQUIRE(stopReturns(state, state->context));
+	CHECK(state->ran.load() == 4);
+	REQUIRE(stopReturns(state, state->other));
+}
+
+TEST_CASE("Context: stop returns when a plain wait counts on an outside thread to steal")
+{
+	struct State
+	{
+		multi::Context context;
+		std::atomic<bool> outerRunning{false};
+		std::atomic<bool> outsideHeld{false};
+		std::atomic<bool> dispatched{false};
+		std::atomic<bool> nestedRan{false};
+		std::atomic<bool> outerDone{false};
+	};
+	const auto state = std::make_shared<State>();
+	state->context.start(1);
+
+	// The outside thread takes the first task, as the only worker never looks for
+	// one, and is held in it until the pool has closed. By then the nested task is
+	// queued, and the outside thread's next steal is all that can run it.
+	state->context.async([s = state.get()]()
+						 {
+		s->outerRunning = true;
+		s->context.async([s]()
+						 {
+			s->outsideHeld = true;
+			awaitClosed(s->context); });
+		support::awaitFlag(s->outsideHeld);
+		const auto nested = s->context.async([s]()
+											 { s->nestedRan = true; });
+		s->dispatched = true;
+		nested.wait();
+		s->outerDone = true; });
+
+	support::awaitFlag(state->outerRunning); // on the worker, not stolen
+	std::thread outside([state]()
+						{ state->context.waitUntil([&state]()
+												   { return state->outerDone.load(); }); });
+	support::awaitFlag(state->dispatched);
+	const bool stopped = stopReturns(state, state->context);
+	if (stopped)
+		outside.join();
+	else
+		outside.detach();
+	REQUIRE(stopped);
+	CHECK(state->nestedRan.load());
+}
+
+TEST_CASE("Context: stop waits for a task an outside thread has stolen")
+{
+	struct State
+	{
+		multi::Context context;
+		std::atomic<bool> workerHeld{false};
+		std::atomic<bool> stolen{false};
+		std::atomic<bool> release{false};
+		std::atomic<bool> finished{false};
+		std::atomic<bool> stopped{false};
+		std::atomic<bool> finishedFirst{false};
+	};
+	const auto state = std::make_shared<State>();
+	state->context.start(1);
+
+	// Hold the only worker until the outside thread has the task, and no longer,
+	// so that the thief is all there is for stop() to wait for.
+	state->context.async([s = state.get()]()
+						 {
+		s->workerHeld = true;
+		support::awaitFlag(s->stolen); });
+	support::awaitFlag(state->workerHeld);
+	state->context.async([s = state.get()]()
+						 {
+		s->stolen = true;
+		support::awaitFlag(s->release);
+		s->finished = true; });
+	std::thread outside([state]()
+						{ state->context.waitUntil([&state]()
+												   { return state->finished.load(); }); });
+	support::awaitFlag(state->stolen);
+
+	std::thread stopper([state]()
+						{
+		state->context.stop();
+		state->finishedFirst = state->finished.load();
+		state->stopped = true; });
+	awaitClosed(state->context);
+	const auto stopped = [&state]()
+	{ return state->stopped.load(); };
+	const bool outlasted = support::waitFor(stopped, std::chrono::milliseconds(200));
+	state->release = true;
+	const bool returned = support::waitFor(stopped, std::chrono::seconds(10));
+	outside.join();
+	if (returned)
+		stopper.join();
+	else
+		stopper.detach();
+
+	CHECK_FALSE(outlasted);
+	REQUIRE(returned);
+	CHECK(state->finishedFirst.load());
 }
 
 TEST_CASE("Context: each over vector")

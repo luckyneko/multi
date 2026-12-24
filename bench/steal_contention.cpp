@@ -21,7 +21,7 @@
 // ---------------------------------------------------------------------------
 // steal_contention — multiple external driver threads issue parallel work
 // simultaneously. While each driver waits for its own batch it spins on
-// tryStealAny. Without victim-index rotation, every driver hits worker 0's
+// tryRunStolen. Without victim-index rotation, every driver hits worker 0's
 // deque mutex first on each scan, concentrating contention on a single
 // cache line. The async variant pushes the contention harder: each
 // Handle::wait re-enters the steal loop on every round-trip with no chunked
