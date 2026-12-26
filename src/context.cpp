@@ -44,18 +44,6 @@ namespace multi
 
 	bool Context::tryRunSteal()
 	{
-		details::Task stolen;
-		if (m_workerPool.tryStealAny(&stolen))
-		{
-			try
-			{
-				stolen();
-			}
-			catch (...)
-			{
-			}
-			return true;
-		}
-		return false;
+		return m_workerPool.tryRunStolen();
 	}
 } // namespace multi

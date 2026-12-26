@@ -43,9 +43,19 @@ namespace multi
 		///         True otherwise, including for 0.
 		bool start(int threadCount = -1);
 
-		/// Stop all workers, draining in-flight tasks first. Blocks until every
-		/// worker has exited. No-op on an inactive pool; the pool can be
-		/// start()ed again afterwards.
+		/// Stop all workers, for application shutdown. Blocks until every worker
+		/// has exited and every task queued on the pool has finished, whichever
+		/// thread runs it: a worker, or a thread that took it while waiting in
+		/// parallel / each / range / waitAll / waitAny / waitUntil. No-op on an
+		/// inactive pool; the pool can be start()ed again afterwards.
+		///
+		/// Whatever a task dispatches once stop() has begun runs inline on that
+		/// task's thread. Work queued before then can still be taken by any
+		/// thread that waits by stealing.
+		///
+		/// Call it from the thread that shuts the application down, never from
+		/// within a task, and never have a task wait for it to return: stop()
+		/// waits for that task, so neither could finish.
 		void stop();
 
 		/// @return Number of running worker threads; 0 when the pool is inactive.

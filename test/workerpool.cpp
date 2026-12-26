@@ -6,6 +6,7 @@
  *  (See accompanying file LICENSE.md)
  */
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_all.hpp>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <future>
 #include <memory>
 #include <multi/details/workerpool.h>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -39,6 +41,42 @@ namespace
 							 { return std::move(task); });
 		else
 			pool.submit(std::move(task));
+	}
+
+	// Queue tasks that count themselves in ran until the deque refuses one, so
+	// that the next submit() runs its task inline. For a pool of one worker that
+	// is held, or that is the caller. Returns how many were queued.
+	int fillDeque(multi::details::WorkerPool& pool, std::atomic<int>& ran)
+	{
+		for (int queued = 0;; ++queued)
+		{
+			multi::details::Task task([&ran]()
+									  { ran.fetch_add(1); });
+			if (!pool.trySubmit(task))
+				return queued;
+		}
+	}
+
+	// Wait, without stealing, for a stop() that another thread is certain to call.
+	void awaitClosed(const multi::details::WorkerPool& pool)
+	{
+		while (pool.isActive())
+			std::this_thread::yield();
+	}
+
+	// Steal from pool until done() is true, as a task that waits does. Bounded, so
+	// a pool that refuses the steal gives false. Where nobody else can take the
+	// work, the first poll runs all of it, whatever the machine is doing.
+	template <class Done>
+	bool stealUntil(multi::details::WorkerPool& pool, Done done)
+	{
+		return support::waitFor([&]()
+								{
+			multi::details::Task stolen;
+			while (!done() && pool.tryStealAny(&stolen))
+				stolen();
+			return done(); },
+								k_wakeTimeout);
 	}
 } // namespace
 
@@ -478,6 +516,293 @@ TEST_CASE("WorkerPool: external steal and stop race without touching freed worke
 		b.join();
 
 		CHECK(totalRun.load(std::memory_order_relaxed) == numTasks);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Stopping under a wait: a task that queued work before stop() closed the pool,
+// and waits for it by stealing, must still be able to take it back. stop() cannot
+// finish before that task does. Each steal is bounded, so a pool that refuses it
+// fails an assertion instead of hanging the suite.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("WorkerPool: a running task can still steal once stop has closed the pool")
+{
+	multi::details::WorkerPool pool;
+	pool.start(1);
+
+	static constexpr int k_nested = 4; // static: the nested lambdas read it without a capture
+	std::atomic<bool> outerRunning(false);
+	std::atomic<int> nestedRan(0);
+	bool answered = false;
+
+	// The only worker, so nobody else can run what it queues.
+	pool.submit([&]()
+				{
+		pool.submitBatch(k_nested, [&nestedRan](size_t)
+						 { return multi::details::Task([&nestedRan]()
+													   { nestedRan.fetch_add(1); }); });
+		outerRunning = true;
+		awaitClosed(pool);
+		answered = stealUntil(pool, [&nestedRan]()
+							  { return nestedRan.load() == k_nested; }); });
+
+	support::awaitFlag(outerRunning);
+	pool.stop(); // joins the worker, so what the task wrote is visible here
+	CHECK(answered);
+	CHECK(nestedRan.load() == k_nested);
+}
+
+TEST_CASE("WorkerPool: a task run inline by a full deque can still steal once stop has closed the pool")
+{
+	multi::details::WorkerPool pool;
+	pool.start(1);
+
+	// Hold the only worker, so nothing drains its deque and nobody but the inline
+	// task can run what is queued there.
+	std::atomic<bool> workerHeld(false), release(false);
+	pool.submit([&]()
+				{
+		workerHeld = true;
+		support::awaitFlag(release); });
+	support::awaitFlag(workerHeld);
+
+	std::atomic<int> queuedRan(0);
+	const int queued = fillDeque(pool, queuedRan);
+
+	// This submit finds the deque full, so its task runs on this thread, inside
+	// the slot that stop() is waiting for.
+	const std::thread::id submitter = std::this_thread::get_id();
+	std::thread::id ranOn;
+	bool answered = false;
+	std::atomic<bool> inlineRunning(false);
+	std::thread stopper([&]()
+						{
+		support::awaitFlag(inlineRunning);
+		pool.stop(); });
+	pool.submit([&]()
+				{
+		ranOn = std::this_thread::get_id();
+		inlineRunning = true;
+		awaitClosed(pool);
+		answered = stealUntil(pool, [&]()
+							  { return queuedRan.load() == queued; });
+		release = true; });
+	stopper.join();
+
+	CHECK(ranOn == submitter);
+	CHECK(answered);
+	CHECK(queuedRan.load() == queued);
+}
+
+TEST_CASE("WorkerPool: a worker that ran a task inline can still steal once stop has closed the pool")
+{
+	multi::details::WorkerPool pool;
+	pool.start(1);
+
+	std::atomic<bool> outerRunning(false);
+	std::atomic<int> queuedRan(0);
+	int queued = 0;
+	std::thread::id worker, inlineRanOn;
+	bool answered = false;
+
+	// The worker fills its own deque, so the submit after that runs inline and
+	// returns before the pool closes. It is a worker still.
+	pool.submit([&]()
+				{
+		worker = std::this_thread::get_id();
+		queued = fillDeque(pool, queuedRan);
+		pool.submit([&inlineRanOn]()
+					{ inlineRanOn = std::this_thread::get_id(); });
+		outerRunning = true;
+		awaitClosed(pool);
+		answered = stealUntil(pool, [&]()
+							  { return queuedRan.load() == queued; }); });
+
+	support::awaitFlag(outerRunning);
+	pool.stop();
+	CHECK(inlineRanOn == worker);
+	CHECK(answered);
+	CHECK(queuedRan.load() == queued);
+}
+
+TEST_CASE("WorkerPool: a worker running another pool's task inline can still steal from its own")
+{
+	multi::details::WorkerPool own, other;
+	own.start(1);
+	other.start(1);
+
+	// Hold the other pool's only worker and fill its deque, so that a submit to it
+	// runs inline on own's worker.
+	std::atomic<bool> otherHeld(false), release(false);
+	other.submit([&]()
+				 {
+		otherHeld = true;
+		support::awaitFlag(release); });
+	support::awaitFlag(otherHeld);
+	std::atomic<int> otherRan(0);
+	const int otherQueued = fillDeque(other, otherRan);
+
+	std::atomic<bool> inlineRunning(false), nestedRan(false);
+	std::thread::id worker, inlineRanOn;
+	bool answered = false;
+	own.submit([&]()
+			   {
+		worker = std::this_thread::get_id();
+		own.submit([&nestedRan]()
+				   { nestedRan = true; });
+		other.submit([&]()
+					 {
+			inlineRanOn = std::this_thread::get_id();
+			inlineRunning = true;
+			awaitClosed(own);
+			answered = stealUntil(own, [&nestedRan]()
+								  { return nestedRan.load(); }); }); });
+
+	support::awaitFlag(inlineRunning);
+	own.stop();
+	release = true;
+	other.stop();
+	CHECK(inlineRanOn == worker);
+	CHECK(answered);
+	CHECK(nestedRan.load());
+	CHECK(otherRan.load() == otherQueued);
+}
+
+TEST_CASE("WorkerPool: a leftover task run by stop can steal the rest")
+{
+	// A start() that fails before its first worker exists leaves everything
+	// queued to stop()'s own drain, which runs it on this thread. One of the two
+	// tasks waits for the other. Queued in both orders, so that in one of them the
+	// drain takes the waiter first, whichever end it takes from.
+	const bool waiterFirst = GENERATE(false, true);
+	CAPTURE(waiterFirst);
+
+	multi::details::WorkerPool pool;
+	std::atomic<bool> otherRan(false);
+	bool answered = false;
+
+	const auto waiter = [&]()
+	{
+		answered = stealUntil(pool, [&otherRan]()
+							  { return otherRan.load(); });
+	};
+	const auto other = [&otherRan]()
+	{ otherRan = true; };
+
+	const bool started = pool.start(1, [&](size_t)
+									{
+		if (waiterFirst)
+		{
+			pool.submit(waiter);
+			pool.submit(other);
+		}
+		else
+		{
+			pool.submit(other);
+			pool.submit(waiter);
+		}
+		throw std::runtime_error("no worker"); });
+
+	CHECK_FALSE(started);
+	CHECK(answered);
+	CHECK(otherRan.load());
+}
+
+// The drain and outside thieves empty the same deques at once, and stop() frees
+// them as soon as they are empty: every task must still run exactly once. With no
+// worker, whatever is queued as start() fails is left to those two.
+TEST_CASE("WorkerPool: outside thieves race the drain in stop without lost tasks", "[stress]")
+{
+	constexpr int k_tasks = 3000; // far more than the local half holds
+	for (int trial = 0; trial < 64; ++trial)
+	{
+		multi::details::WorkerPool pool;
+		std::vector<std::atomic<int>> runs(k_tasks);
+		std::atomic<int> stolenRuns(0);
+		std::atomic<bool> keepStealing(true);
+		std::vector<std::thread> thieves;
+
+		// The first task the drain runs holds it until a thief has had one, so
+		// that the two really do overlap. Bounded, for a pool that refuses them.
+		const std::thread::id drainer = std::this_thread::get_id();
+		bool drainHeld = false; // only the drainer's
+		const auto awaitThief = [&]()
+		{
+			if (std::this_thread::get_id() != drainer || drainHeld)
+				return;
+			drainHeld = true;
+			const auto deadline = std::chrono::steady_clock::now() + k_wakeTimeout;
+			while (stolenRuns.load() == 0 && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::yield();
+		};
+
+		const bool started = pool.start(1, [&](size_t)
+										{
+			pool.submitBatch(k_tasks, [&runs, &awaitThief](size_t i)
+							 { return multi::details::Task([&runs, &awaitThief, i]()
+														   {
+				awaitThief();
+				runs[i].fetch_add(1); }); });
+			for (int t = 0; t < 3; ++t)
+				thieves.emplace_back([&]()
+									 {
+					awaitClosed(pool);
+					multi::details::Task stolen;
+					while (keepStealing.load())
+					{
+						if (pool.tryStealAny(&stolen))
+						{
+							stolen();
+							stolenRuns.fetch_add(1);
+						}
+						else
+							std::this_thread::yield();
+					} });
+			throw std::runtime_error("no worker"); });
+
+		keepStealing = false;
+		for (auto& thief : thieves)
+			thief.join();
+		CHECK_FALSE(started);
+		CHECK(std::all_of(runs.begin(), runs.end(), [](const std::atomic<int>& n)
+						  { return n.load() == 1; }));
+		REQUIRE(stolenRuns.load() > 0);
+	}
+}
+
+// The first case above, wherever stop() happens to land among tasks that are all
+// waiting on what they queued.
+TEST_CASE("WorkerPool: stop races tasks that wait on nested work", "[stress]")
+{
+	constexpr int k_outer = 64;
+	constexpr int k_nested = 4;
+	for (int trial = 0; trial < 32; ++trial)
+	{
+		multi::details::WorkerPool pool;
+		pool.start(2);
+
+		std::atomic<int> nestedRan(0);
+		std::atomic<int> waitsAnswered(0);
+		pool.submitBatch(k_outer, [&](size_t)
+						 { return multi::details::Task([&]()
+													   {
+			// Owned by the nested tasks too: a wait that gives up returns before
+			// they have run.
+			const auto remaining = std::make_shared<std::atomic<int>>(k_nested);
+			pool.submitBatch(k_nested, [&nestedRan, &remaining](size_t)
+							 { return multi::details::Task([&nestedRan, remaining]()
+														   {
+				nestedRan.fetch_add(1, std::memory_order_relaxed);
+				remaining->fetch_sub(1, std::memory_order_acq_rel); }); });
+			if (stealUntil(pool, [&remaining]()
+						   { return remaining->load(std::memory_order_acquire) == 0; }))
+				waitsAnswered.fetch_add(1, std::memory_order_relaxed); }); });
+
+		std::this_thread::sleep_for(std::chrono::microseconds(5 * trial));
+		pool.stop();
+		CHECK(waitsAnswered.load() == k_outer);
+		CHECK(nestedRan.load() == k_outer * k_nested);
 	}
 }
 

@@ -19,6 +19,7 @@ namespace multi::details
 		: m_workers()
 		, m_workerCount(0)
 		, m_opLock()
+		, m_stealLock()
 		, m_nextWorker(0)
 		, m_nextVictim(0)
 		, m_parkedCount(0)
@@ -58,6 +59,7 @@ namespace multi::details
 		m_nextVictim.store(0, std::memory_order_relaxed);
 		m_parkedCount.store(0, std::memory_order_relaxed);
 		m_opLock.activate();
+		m_stealLock.activate();
 
 		try
 		{
@@ -78,6 +80,11 @@ namespace multi::details
 
 	void WorkerPool::stop()
 	{
+		// Closes the pool to new work only. Stealing stays open until the deques
+		// are empty: a task that stop() waits for may itself be waiting for work
+		// queued before this, and that work may be left to any thread that waits
+		// by stealing, whether a worker, a submitter running a task inline, this
+		// one while it drains, or an outside thread.
 		m_opLock.deactivate();
 
 		// Wake workers to drain any tasks pushed before deactivation. This
@@ -96,13 +103,19 @@ namespace multi::details
 		assert(m_parkedCount.load(std::memory_order_relaxed) == 0);
 
 		// Drain tasks a late submitter may have pushed after the last worker
-		// checked its deque. The op-lock ensures no new pushes occur.
+		// checked its deque. The op-lock ensures no new pushes occur, and with no
+		// push in progress pop() fails only on an empty deque, however many
+		// thieves are at it: this leaves nothing queued.
 		Task leftover;
 		for (size_t i = 0; i < m_workerCount; ++i)
 		{
 			while (m_workers[i].deque.pop(&leftover))
 				runTask(leftover);
 		}
+
+		// Nothing is left to steal. Refuse new thieves and wait for the ones still
+		// in the deques, or still running what they took (tryRunStolen).
+		m_stealLock.deactivate();
 
 		m_workers.reset();
 		m_workerCount = 0;
@@ -152,10 +165,22 @@ namespace multi::details
 
 	bool WorkerPool::tryStealAny(Task* task)
 	{
-		std::unique_lock<OperationLock> op(m_opLock, std::try_to_lock);
-		if (!op)
-			return false;
+		std::unique_lock<OperationLock> slot(m_stealLock, std::try_to_lock);
+		return slot && stealFromAny(task);
+	}
 
+	bool WorkerPool::tryRunStolen()
+	{
+		std::unique_lock<OperationLock> slot(m_stealLock, std::try_to_lock);
+		Task stolen;
+		if (!slot || !stealFromAny(&stolen))
+			return false;
+		runTask(stolen); // stop() waits for the slot, and so for the task
+		return true;
+	}
+
+	bool WorkerPool::stealFromAny(Task* task)
+	{
 		// Rotate start to spread contention across workers.
 		const size_t base = m_nextVictim.fetch_add(1, std::memory_order_relaxed) % m_workerCount;
 		for (size_t i = 0; i < m_workerCount; ++i)
